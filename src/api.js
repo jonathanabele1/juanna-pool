@@ -8,15 +8,24 @@ export function setDemoLive(on) {
   try { localStorage.setItem('demoLive', on ? 'on' : 'off') } catch {}
 }
 
+// Server and ESPN errors, for the admin toasts (App.vue shows them in admin mode only)
+export const reportError = (message, url = '') => window.dispatchEvent(new CustomEvent('pool:error', { detail: { message, url } }))
+
 async function call(url, opts = {}) {
   if (demoLive) opts = { ...opts, headers: { ...opts.headers, 'X-Demo-Live': '1' } }
-  const r = await fetch(url, opts)
+  let r
+  try { r = await fetch(url, opts) } catch (e) { reportError(`Couldn't reach the server: ${e.message}`, url); throw e }
   if (!r.ok) {
     const body = await r.json().catch(() => ({}))
     if (r.status === 401 && !url.startsWith('/api/auth/')) window.dispatchEvent(new Event('pool:logged-out'))
-    throw new Error(typeof body.detail === 'string' ? body.detail : r.statusText)
+    const message = typeof body.detail === 'string' ? body.detail : r.statusText
+    if (r.status !== 401) reportError(`${r.status}: ${message || 'no details (Cloudflare error page?)'}`, url)
+    throw new Error(message)
   }
-  return r.json()
+  const j = await r.json()
+  // the server couldn't reach ESPN and answered with the scores it saved last time
+  if (j?.offline && j.error) reportError(`ESPN unreachable, showing saved scores: ${j.error.error}`, url)
+  return j
 }
 const send = (method, url, body) => call(url, { method, headers: JSON_HEADERS, body: JSON.stringify(body) })
 
@@ -57,6 +66,7 @@ export const admin = {
   setDeadlines: (n, overrides) => send('PUT', `/api/admin/weeks/${n}/deadlines`, { overrides }),
   setPick: (userId, n, body) => send('PATCH', `/api/admin/picks/${userId}/${n}`, body),
   deleteLines: n => call(`/api/admin/weeks/${n}/lines`, { method: 'DELETE' }),
+  repullScores: n => send('POST', `/api/admin/weeks/${n}/scores`, {}),
   signup: () => call('/api/admin/signup'),
   setSignup: body => send('PUT', '/api/admin/signup', body),
   leagueEmails: () => call('/api/admin/league-emails'),

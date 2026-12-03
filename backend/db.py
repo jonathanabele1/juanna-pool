@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 CREATE TABLE IF NOT EXISTS teams (
   abbr TEXT PRIMARY KEY,
-  location TEXT, name TEXT, logo TEXT, color TEXT
+  location TEXT, name TEXT, logo TEXT, color TEXT, alternate_color TEXT
 );
 CREATE TABLE IF NOT EXISTS results (
   event_id TEXT PRIMARY KEY,
@@ -79,7 +79,9 @@ CREATE TABLE IF NOT EXISTS results (
   home_score INTEGER, away_score INTEGER,
   kickoff TEXT,
   line TEXT,  -- JSON {favorite, spread}: the market line, last seen before kickoff (ESPN drops it once a game starts)
-  live TEXT   -- JSON clock / possession / field position while the game is on (espn._live), else NULL
+  live TEXT,  -- JSON clock / possession / field position while the game is on (espn._live), else NULL
+  detail TEXT,  -- ESPN's short status ("Final", "Final/OT"); NULL on rows saved before it was kept
+  home_record TEXT, away_record TEXT  -- each team's record going into the game
 );
 -- DraftKings public betting splits, last seen before kickoff
 CREATE TABLE IF NOT EXISTS splits (
@@ -146,9 +148,11 @@ def init() -> None:
                 c.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         if "kickoff" not in _columns(c, "results"):
             c.execute("ALTER TABLE results ADD COLUMN kickoff TEXT")
-        for col in ("line", "live"):
+        for col in ("line", "live", "detail", "home_record", "away_record"):
             if col not in _columns(c, "results"):
                 c.execute(f"ALTER TABLE results ADD COLUMN {col} TEXT")
+        if "alternate_color" not in _columns(c, "teams"):
+            c.execute("ALTER TABLE teams ADD COLUMN alternate_color TEXT")
 
 
 init()
@@ -436,25 +440,29 @@ def save_results(week: int, events: list[dict]) -> None:
         (e["id"], week, e["state"], e["home"]["abbr"], e["away"]["abbr"],
          e["scores"]["home"], e["scores"]["away"], e.get("kickoff"),
          json.dumps(e["line"]) if e["state"] == "pre" and e.get("line") else None,
-         json.dumps(e["live"]) if e.get("live") else None)
+         json.dumps(e["live"]) if e.get("live") else None,
+         e.get("detail") or "", e["home"].get("record"), e["away"].get("record"))
         for e in events
     ]
-    teams = {t["abbr"]: (t["abbr"], t["location"], t["name"], t["logo"], t["color"])
+    teams = {t["abbr"]: (t["abbr"], t["location"], t["name"], t["logo"], t["color"], t.get("alternateColor"))
              for e in events for t in (e["home"], e["away"]) if t["abbr"]}
     with conn() as c:
         c.executemany("""INSERT INTO results
-                         (event_id, week, state, home_abbr, away_abbr, home_score, away_score, kickoff, line, live)
-                         VALUES (?,?,?,?,?,?,?,?,?,?)
+                         (event_id, week, state, home_abbr, away_abbr, home_score, away_score, kickoff, line, live,
+                          detail, home_record, away_record)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                          ON CONFLICT(event_id) DO UPDATE SET
                            week=excluded.week, state=excluded.state, home_abbr=excluded.home_abbr,
                            away_abbr=excluded.away_abbr, home_score=excluded.home_score,
                            away_score=excluded.away_score, kickoff=excluded.kickoff,
-                           line=COALESCE(excluded.line, results.line), live=excluded.live""", rows)
+                           line=COALESCE(excluded.line, results.line), live=excluded.live, detail=excluded.detail,
+                           home_record=excluded.home_record, away_record=excluded.away_record""", rows)
         # drop the week label from games an older bug filed under this week (results stay, keyed by event)
         ids = [e["id"] for e in events]
         c.execute(f"UPDATE results SET week=NULL WHERE week=? AND event_id NOT IN ({','.join('?' * len(ids))})",
                   [week, *ids])
-        c.executemany("INSERT OR REPLACE INTO teams VALUES (?,?,?,?,?)", teams.values())
+        c.executemany("INSERT OR REPLACE INTO teams (abbr, location, name, logo, color, alternate_color) VALUES (?,?,?,?,?,?)",
+                      teams.values())
 
 
 def get_results(real: bool = False) -> dict[str, dict]:
@@ -472,19 +480,34 @@ def kickoffs(week: int) -> dict[str, str]:
 
 
 def stored_events(week: int, since: str) -> list[dict]:
-    """A week's games as last fetched from ESPN (the schedule doesn't change), in fetch_week's event shape."""
+    """A week's games as last fetched from ESPN, in fetch_week's event shape. `detail` is "" on rows saved before it was
+    kept (and on games not started), so a finished week only counts as complete once it's been saved again."""
     with conn() as c:
         rows = c.execute("""SELECT r.*, h.location AS h_loc, h.name AS h_name, h.logo AS h_logo, h.color AS h_color,
-                                   a.location AS a_loc, a.name AS a_name, a.logo AS a_logo, a.color AS a_color
+                                   h.alternate_color AS h_alt, a.location AS a_loc, a.name AS a_name, a.logo AS a_logo,
+                                   a.color AS a_color, a.alternate_color AS a_alt
                             FROM results r LEFT JOIN teams h ON h.abbr = r.home_abbr LEFT JOIN teams a ON a.abbr = r.away_abbr
                             WHERE r.week=? AND r.kickoff >= ? ORDER BY r.kickoff""", (week, since)).fetchall()
     team = lambda r, p: {"abbr": r[f"{'home' if p == 'h' else 'away'}_abbr"], "location": r[f"{p}_loc"] or "",
                          "name": r[f"{p}_name"] or r[f"{'home' if p == 'h' else 'away'}_abbr"], "logo": r[f"{p}_logo"],
-                         "color": r[f"{p}_color"], "record": None}
-    return [{"id": r["event_id"], "kickoff": r["kickoff"], "state": r["state"], "detail": "",
+                         "color": r[f"{p}_color"], "alternateColor": r[f"{p}_alt"],
+                         "record": r[f"{'home' if p == 'h' else 'away'}_record"]}
+    return [{"id": r["event_id"], "kickoff": r["kickoff"], "state": r["state"], "detail": r["detail"] or "", "live": None,
              "home": team(r, "h"), "away": team(r, "a"),
              "scores": {"home": r["home_score"], "away": r["away_score"]},
              "line": json.loads(r["line"]) if r["line"] else None} for r in rows]
+
+
+def stored_current_week(now: str, since: str) -> int | None:
+    """The week of the first game kicking off at `now` or later (the caller sets it about half a day back, so a game
+    night stays its own week), else the season's last saved week: ESPN's current week, as best the saved schedule
+    can tell while ESPN is unreachable."""
+    with conn() as c:
+        r = c.execute("""SELECT week FROM results WHERE week IS NOT NULL AND kickoff >= ? AND kickoff >= ?
+                         ORDER BY kickoff LIMIT 1""", (now, since)).fetchone()
+        r = r or c.execute("SELECT MAX(week) AS week FROM results WHERE week IS NOT NULL AND kickoff >= ?",
+                           (since,)).fetchone()
+    return r["week"] if r else None
 
 
 def save_splits(by_event: dict[str, dict]) -> None:

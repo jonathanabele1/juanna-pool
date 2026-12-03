@@ -98,13 +98,35 @@ async function refreshTheirs() {
 }
 watch(() => other.value?.id, () => { theirSummaries.value = []; refreshTheirs() })
 
+// ---- admin toasts: server and ESPN errors, so a problem like ESPN being unreachable shows up right away ----
+const toasts = ref([])
+const lastShown = new Map()  // message -> when it was last shown: polling repeats the same error every few minutes
+let toastId = 0
+const TOAST_MS = 10 * 1000
+const REPEAT_MS = 5 * 60 * 1000
+function onError(e) {
+  if (!asAdmin.value) return
+  const { message, url } = e.detail
+  const now = Date.now()
+  if (now - (lastShown.get(message) || 0) < REPEAT_MS) return
+  lastShown.set(message, now)
+  const t = { id: ++toastId, message, url: url.split('?')[0] }
+  toasts.value = [...toasts.value.slice(-2), t]
+  setTimeout(() => dismissToast(t.id), TOAST_MS)
+}
+const dismissToast = id => { toasts.value = toasts.value.filter(t => t.id !== id) }
+
 onMounted(async () => {
   window.addEventListener('pool:logged-out', onLoggedOut)
+  window.addEventListener('pool:error', onError)
   try { user.value = await getMe() } catch { /* not logged in */ }
   checked.value = true
   if (user.value) start()
 })
-onUnmounted(() => window.removeEventListener('pool:logged-out', onLoggedOut))
+onUnmounted(() => {
+  window.removeEventListener('pool:logged-out', onLoggedOut)
+  window.removeEventListener('pool:error', onError)
+})
 watch(asAdmin, on => { if (!on && user.value && tab.value === 'admin') tab.value = 'picks' }, { immediate: true })
 </script>
 
@@ -149,6 +171,13 @@ watch(asAdmin, on => { if (!on && user.value && tab.value === 'admin') tab.value
         <StatsView v-if="tab === 'stats'" :user-id="shown?.id" :mine="!other" :player="shown" :refresh="statsRefresh" @mine="viewing = null" />
         <AdminView v-if="tab === 'admin' && asAdmin" :me="user" :current-week="currentWeek || week" @announcement="announcement = $event" />
       </template>
+
+      <div v-if="asAdmin && toasts.length" class="toasts" role="status" aria-live="polite">
+        <div v-for="t in toasts" :key="t.id" class="toast">
+          <span><b>⚠️ Error</b> {{ t.message }}<small v-if="t.url">{{ t.url }}</small></span>
+          <button class="toast-x" aria-label="Dismiss" @click="dismissToast(t.id)">×</button>
+        </div>
+      </div>
     </div>
   </template>
 </template>

@@ -5,11 +5,12 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from . import auth, db
+from . import auth, db, espn
 from .weeks import deadline_info, has_picks, merge, scored
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(auth.admin_user)])
@@ -121,7 +122,19 @@ def week_overview(n: int):
         if u["active"] or p:
             players.append(row)
     return {"week": n, "games": len(lines), "hasImage": bool(w and w["hasImage"]),
-            "deadlines": info["groups"], "players": players}
+            "deadlines": info["groups"], "players": players, "espnError": espn.last_error}
+
+
+@router.post("/weeks/{n}/scores")
+def repull_scores(n: int):
+    """Fetch the week from ESPN now, past the cache and the saved copy, and save it. A failure comes back as
+    {ok: false, error} (not an error status, which Cloudflare would swap for its own page)."""
+    try:
+        events = espn.download(n)["events"]
+    except httpx.HTTPError:
+        return {"ok": False, "error": espn.last_error["error"]}
+    states = [e["state"] for e in events]
+    return {"ok": True, "games": len(events), "final": states.count("post"), "live": states.count("in")}
 
 
 @router.put("/weeks/{n}/deadlines")
