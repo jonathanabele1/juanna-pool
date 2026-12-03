@@ -2,6 +2,7 @@
 
 DraftKings' own site blocks automated requests, so we don't hit it directly.
 """
+import logging
 import time
 
 import httpx
@@ -13,8 +14,13 @@ ESPN = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
 SEASON = 2026
 LIVE_TTL = 30  # seconds; games in progress refresh this often
 FINAL_TTL = 3600
+RETRY_AFTER = 60  # seconds; after a failed fetch, serve the saved copy this long before trying ESPN again
+SINCE = f"{SEASON}-09-01"  # saved games before this are last season's (week numbers repeat)
 
 _cache: dict = {}  # key (week|None) -> (fetched_at, data)
+log = logging.getLogger("uvicorn.error")  # shows up in the Railway logs
+_retry_at = 0.0
+last_error: dict | None = None  # {at (ms), week, error} from the last failed fetch, until one succeeds
 
 
 def _team(c: dict) -> dict:
@@ -138,16 +144,39 @@ def _fetch_week(week: int | None = None) -> dict:
         ttl = FINAL_TTL if all(e["state"] == "post" for e in hit[1]["events"]) else LIVE_TTL
         if now - hit[0] < ttl:
             return hit[1]
+    stored = db.stored_events(week, SINCE) if week else []
+    if stored and all(e["state"] == "post" and e["detail"] for e in stored):
+        return {"week": week, "fetchedAt": int(now * 1000), "events": stored}  # finished: nothing left to change
+    if now >= _retry_at:
+        try:
+            return download(week)
+        except httpx.HTTPError:
+            pass
+    # offline: the schedule and scores we saved last time
+    if not week:  # the current week: guess it from the saved schedule
+        week = db.stored_current_week(time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now - 12 * 3600)), SINCE)
+        stored = db.stored_events(week, SINCE) if week else []
+    if stored:
+        return {"week": week, "fetchedAt": int(now * 1000), "events": stored, "offline": True, "error": last_error}
+    raise HTTPException(503, f"Could not reach ESPN: {last_error['error'] if last_error else 'unknown error'}")
+
+
+def download(week: int | None = None) -> dict:
+    """A week straight from ESPN (None = the current week), saved and cached. Raises httpx.HTTPError when ESPN can't be
+    reached; until RETRY_AFTER passes, other requests then use the saved copy instead of trying again."""
+    global _retry_at, last_error
+    now = time.time()
     # with no week, ask for the current scoreboard: dates=SEASON alone returns ~100 games across the calendar year
     params = {"dates": SEASON, "seasontype": 2, "week": week} if week else {}
     try:
         r = httpx.get(ESPN, params=params, timeout=15)
         r.raise_for_status()
     except httpx.HTTPError as exc:
-        stored = db.stored_events(week, f"{SEASON}-09-01") if week else []
-        if stored:  # offline: the schedule and final scores we saved last time
-            return {"week": week, "fetchedAt": int(now * 1000), "events": stored, "offline": True}
-        raise HTTPException(502, f"Could not reach ESPN: {exc}")
+        _retry_at = now + RETRY_AFTER
+        last_error = {"at": int(now * 1000), "week": week, "error": f"{type(exc).__name__}: {exc}"}
+        log.warning("ESPN fetch failed (week %s): %s", week, last_error["error"])
+        raise
+    _retry_at, last_error = 0, None
     j = r.json()
     number = (j.get("week") or {}).get("number") or week
     data = {

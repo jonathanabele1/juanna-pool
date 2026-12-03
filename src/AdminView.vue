@@ -1,6 +1,6 @@
 <script setup>
 import { ref, reactive, watch, onMounted } from 'vue'
-import { admin, getAnnouncement } from './api.js'
+import { admin, getAnnouncement, reportError } from './api.js'
 
 const props = defineProps({ me: Object, currentWeek: Number })
 const emit = defineEmits(['announcement'])
@@ -27,7 +27,7 @@ async function loadWeek() {
     for (const g of w.deadlines) dlEdit[g.id] = toInput(g.deadline)
   } catch (e) { wkError.value = e.message }
 }
-watch(week, () => { confirmLines.value = false; if (week.value >= 1 && week.value <= 22) loadWeek() })
+watch(week, () => { confirmLines.value = false; repullMsg.value = ''; if (week.value >= 1 && week.value <= 22) loadWeek() })
 
 async function saveDeadline(g, reset = false) {
   try {
@@ -44,6 +44,23 @@ async function savePlayer(r) {
     flash(notes, `p-${r.user.id}`, 'Saved')
     loadWeek()
   } catch (e) { flash(notes, `p-${r.user.id}`, e.message) }
+}
+
+// re-pull this week's scores from ESPN (past the server's cache and saved copy), e.g. after ESPN was unreachable
+const repulling = ref(false)
+const repullMsg = ref('')
+async function repullScores() {
+  repulling.value = true; repullMsg.value = ''
+  try {
+    const r = await admin.repullScores(week.value)
+    if (r.ok) {
+      repullMsg.value = `Updated ${r.games} games: ${r.final} final${r.live ? `, ${r.live} live` : ''}. Reload to see them on the Picks tab.`
+    } else {
+      repullMsg.value = `ESPN failed: ${r.error}`
+      reportError(`Re-pull week ${week.value}: ${r.error}`)
+    }
+    loadWeek()
+  } catch (e) { repullMsg.value = e.message } finally { repulling.value = false }
 }
 
 async function deleteLines() {
@@ -162,6 +179,16 @@ onMounted(() => {
           <template v-else>No lines posted yet.</template>
           Upload or edit lines on the <b>Picks</b> tab. Saving there posts them for everyone.
         </p>
+
+        <h4>Scores</h4>
+        <p class="muted">Scores come from ESPN. If a game looks stuck (still live after it ended, a wrong score), pull the week again.</p>
+        <p v-if="wk.espnError" class="err">
+          Last ESPN fetch failed {{ fmt(new Date(wk.espnError.at).toISOString()) }}: {{ wk.espnError.error }}
+        </p>
+        <div class="row">
+          <button class="btn ghost sm" :disabled="repulling" @click="repullScores">{{ repulling ? 'Pulling…' : `Re-pull week ${week} scores` }}</button>
+          <small class="note">{{ repullMsg }}</small>
+        </div>
 
         <h4>Pick deadlines</h4>
         <p v-if="!wk.deadlines.length" class="muted">No schedule for this week (ESPN unreachable?).</p>
