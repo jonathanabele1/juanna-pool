@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS results (
   detail TEXT,  -- ESPN's short status ("Final", "Final/OT"); NULL on rows saved before it was kept
   home_record TEXT, away_record TEXT  -- each team's record going into the game
 );
+-- an admin's fix for a game ESPN has wrong or stuck (e.g. still live after it ended): wins over ESPN until cleared
+CREATE TABLE IF NOT EXISTS score_overrides (
+  event_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL,  -- pre | in | post
+  home_score INTEGER, away_score INTEGER,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 -- DraftKings public betting splits, last seen before kickoff
 CREATE TABLE IF NOT EXISTS splits (
   event_id TEXT PRIMARY KEY,
@@ -466,11 +473,51 @@ def save_results(week: int, events: list[dict]) -> None:
 
 
 def get_results(real: bool = False) -> dict[str, dict]:
-    """Every game's last-known state and score (with an admin's fake scores in test live mode, unless `real`)."""
+    """Every game's last-known state and score, with an admin's fixes on top (and an admin's fake scores in test live
+    mode, unless `real`)."""
     with conn() as c:
         rows = {r["event_id"]: {**dict(r), "line": json.loads(r["line"] or "null"), "live": json.loads(r["live"] or "null")}
                 for r in c.execute("SELECT * FROM results")}
+        for o in c.execute("SELECT * FROM score_overrides"):
+            if o["event_id"] in rows:
+                rows[o["event_id"]].update(state=o["state"], home_score=o["home_score"], away_score=o["away_score"],
+                                           live=None, overridden=True)
     return rows if real else demo.results(rows)
+
+
+# ---------------- admin score fixes ----------------
+
+def score_overrides() -> dict[str, dict]:
+    with conn() as c:
+        return {r["event_id"]: dict(r) for r in c.execute("SELECT * FROM score_overrides")}
+
+
+def apply_overrides(events: list[dict]) -> list[dict]:
+    """Events (fetch_week's shape) with an admin's fixed state and score in place of ESPN's."""
+    fixes = score_overrides()
+    if not fixes:
+        return events
+    out = []
+    for e in events:
+        o = fixes.get(e["id"])
+        if o:
+            detail = e["detail"] if o["state"] == e["state"] else "Final" if o["state"] == "post" else ""
+            e = {**e, "state": o["state"], "detail": detail, "live": None, "overridden": True,
+                 "scores": {"home": o["home_score"], "away": o["away_score"]}}
+        out.append(e)
+    return out
+
+
+def set_score_override(event_id: str, state: str, home: int | None, away: int | None) -> None:
+    with conn() as c:
+        c.execute("""INSERT INTO score_overrides (event_id, state, home_score, away_score) VALUES (?,?,?,?)
+                     ON CONFLICT(event_id) DO UPDATE SET state=excluded.state, home_score=excluded.home_score,
+                       away_score=excluded.away_score, updated_at=datetime('now')""", (event_id, state, home, away))
+
+
+def clear_score_override(event_id: str) -> None:
+    with conn() as c:
+        c.execute("DELETE FROM score_overrides WHERE event_id=?", (event_id,))
 
 
 def kickoffs(week: int) -> dict[str, str]:
@@ -480,8 +527,9 @@ def kickoffs(week: int) -> dict[str, str]:
 
 
 def stored_events(week: int, since: str) -> list[dict]:
-    """A week's games as last fetched from ESPN, in fetch_week's event shape. `detail` is "" on rows saved before it was
-    kept (and on games not started), so a finished week only counts as complete once it's been saved again."""
+    """A week's games as last fetched from ESPN (with an admin's fixes), in fetch_week's event shape. `detail` is "" on
+    rows saved before it was kept (and on games not started), so a finished week only counts as complete once it's been
+    saved again (or an admin marks the game final)."""
     with conn() as c:
         rows = c.execute("""SELECT r.*, h.location AS h_loc, h.name AS h_name, h.logo AS h_logo, h.color AS h_color,
                                    h.alternate_color AS h_alt, a.location AS a_loc, a.name AS a_name, a.logo AS a_logo,
@@ -492,10 +540,10 @@ def stored_events(week: int, since: str) -> list[dict]:
                          "name": r[f"{p}_name"] or r[f"{'home' if p == 'h' else 'away'}_abbr"], "logo": r[f"{p}_logo"],
                          "color": r[f"{p}_color"], "alternateColor": r[f"{p}_alt"],
                          "record": r[f"{'home' if p == 'h' else 'away'}_record"]}
-    return [{"id": r["event_id"], "kickoff": r["kickoff"], "state": r["state"], "detail": r["detail"] or "", "live": None,
-             "home": team(r, "h"), "away": team(r, "a"),
-             "scores": {"home": r["home_score"], "away": r["away_score"]},
-             "line": json.loads(r["line"]) if r["line"] else None} for r in rows]
+    return apply_overrides([{"id": r["event_id"], "kickoff": r["kickoff"], "state": r["state"], "detail": r["detail"] or "",
+                             "live": None, "home": team(r, "h"), "away": team(r, "a"),
+                             "scores": {"home": r["home_score"], "away": r["away_score"]},
+                             "line": json.loads(r["line"]) if r["line"] else None} for r in rows])
 
 
 def stored_current_week(now: str, since: str) -> int | None:

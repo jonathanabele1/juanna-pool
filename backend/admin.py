@@ -48,6 +48,12 @@ class LeagueEmails(BaseModel):
     emails: dict[int, str]  # week -> where that week's picks go; blank clears it
 
 
+class ScoreFix(BaseModel):
+    state: str  # pre | in | post
+    homeScore: int | None = None
+    awayScore: int | None = None
+
+
 class Signup(BaseModel):
     open: bool = True
     code: str = ""
@@ -107,6 +113,7 @@ def week_overview(n: int):
     info = deadline_info(n, w)
     lines = w["games"] if w else []
     picks = db.week_picks(n)
+    board = db.stored_events(n, espn.SINCE)
     players = []
     for u in db.list_users():
         p = picks.get(u["id"])
@@ -122,7 +129,13 @@ def week_overview(n: int):
         if u["active"] or p:
             players.append(row)
     return {"week": n, "games": len(lines), "hasImage": bool(w and w["hasImage"]),
-            "deadlines": info["groups"], "players": players, "espnError": espn.last_error}
+            "deadlines": info["groups"], "players": players, "espnError": espn.last_error,
+            "done": espn.week_done(board),  # past Tuesday noon ET: scores come from the database, not ESPN
+            "scoreboard": [{"id": e["id"], "kickoff": e["kickoff"], "state": e["state"], "scores": e["scores"],
+                            "overridden": bool(e.get("overridden")),
+                            "home": {k: e["home"][k] for k in ("abbr", "name")},
+                            "away": {k: e["away"][k] for k in ("abbr", "name")}}
+                           for e in board]}
 
 
 @router.post("/weeks/{n}/scores")
@@ -135,6 +148,28 @@ def repull_scores(n: int):
         return {"ok": False, "error": espn.last_error["error"]}
     states = [e["state"] for e in events]
     return {"ok": True, "games": len(events), "final": states.count("post"), "live": states.count("in")}
+
+
+@router.put("/games/{event_id}/score")
+def fix_score(event_id: str, body: ScoreFix):
+    """Set a game's state and score by hand (kept over ESPN's until cleared)."""
+    if body.state not in ("pre", "in", "post"):
+        raise HTTPException(400, "State must be pre, in or post")
+    if body.state == "pre":
+        body.homeScore = body.awayScore = None
+    elif body.homeScore is None or body.awayScore is None or min(body.homeScore, body.awayScore) < 0:
+        raise HTTPException(400, "A live or final game needs both scores (0 or more)")
+    if event_id not in db.get_results(real=True):
+        raise HTTPException(404, "No such game")
+    db.set_score_override(event_id, body.state, body.homeScore, body.awayScore)
+    return {"ok": True}
+
+
+@router.delete("/games/{event_id}/score")
+def clear_score(event_id: str):
+    """Back to ESPN's state and score for this game."""
+    db.clear_score_override(event_id)
+    return {"ok": True}
 
 
 @router.put("/weeks/{n}/deadlines")

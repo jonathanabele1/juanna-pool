@@ -20,11 +20,15 @@ const confirmLines = ref(false)
 
 async function loadWeek() {
   wkError.value = ''
+  const n = week.value
   try {
-    const w = await admin.week(week.value)
+    const w = await admin.week(n)
+    if (n !== week.value) return  // typing "12" asks for week 1 first: don't let its answer land last
     wk.value = w
     rows.value = w.players.map(p => ({ ...p, edit: { adjustment: p.adjustment, adjNote: p.adjNote } }))
     for (const g of w.deadlines) dlEdit[g.id] = toInput(g.deadline)
+    for (const e of w.scoreboard) scoreEdit[e.id] = { state: e.state, away: e.scores.away, home: e.scores.home }
+    if (w.done && unfinished(w)) showGames.value = true
   } catch (e) { wkError.value = e.message }
 }
 watch(week, () => { confirmLines.value = false; repullMsg.value = ''; if (week.value >= 1 && week.value <= 22) loadWeek() })
@@ -61,6 +65,28 @@ async function repullScores() {
     }
     loadWeek()
   } catch (e) { repullMsg.value = e.message } finally { repulling.value = false }
+}
+
+// fix a game's status and score by hand (e.g. stuck live while ESPN is unreachable); it stays until cleared
+const STATES = [['pre', 'Not started'], ['in', 'Live'], ['post', 'Final']]
+const scoreEdit = reactive({})  // event id -> { state, away, home }
+const showGames = ref(false)
+const unfinished = w => w.scoreboard.filter(e => e.state !== 'post').length  // in a closed week: ESPN never finished them
+const changed = e => { const x = scoreEdit[e.id]; return x && (x.state !== e.state || (x.state !== 'pre' && (x.away !== e.scores.away || x.home !== e.scores.home))) }
+async function fixScore(e) {
+  const x = scoreEdit[e.id]
+  try {
+    await admin.fixScore(e.id, { state: x.state, awayScore: x.away === '' ? null : x.away, homeScore: x.home === '' ? null : x.home })
+    flash(notes, `g-${e.id}`, 'Saved')
+    loadWeek()
+  } catch (err) { flash(notes, `g-${e.id}`, err.message) }
+}
+async function clearScore(e) {
+  try {
+    await admin.clearScore(e.id)
+    flash(notes, `g-${e.id}`, 'Back to ESPN')
+    loadWeek()
+  } catch (err) { flash(notes, `g-${e.id}`, err.message) }
 }
 
 async function deleteLines() {
@@ -189,6 +215,40 @@ onMounted(() => {
           <button class="btn ghost sm" :disabled="repulling" @click="repullScores">{{ repulling ? 'Pulling…' : `Re-pull week ${week} scores` }}</button>
           <small class="note">{{ repullMsg }}</small>
         </div>
+        <p v-if="wk.done" class="muted">
+          Week closed (Tuesday noon ET after its last game): its scores stay as saved and aren’t pulled from ESPN anymore.
+        </p>
+        <p v-if="wk.done && unfinished(wk)" class="err">
+          {{ unfinished(wk) }} game{{ unfinished(wk) > 1 ? 's' : '' }} never got a final score from ESPN. Fix {{ unfinished(wk) > 1 ? 'them' : 'it' }} below.
+        </p>
+        <template v-if="wk.scoreboard.length">
+          <button class="linkish" @click="showGames = !showGames">
+            {{ showGames ? 'Hide games' : `Fix a game by hand (${wk.scoreboard.length} games)` }}
+            <template v-if="wk.scoreboard.some(e => e.overridden)"> · {{ wk.scoreboard.filter(e => e.overridden).length }} fixed</template>
+          </button>
+          <template v-if="showGames">
+            <p class="muted">A fix stays in place over ESPN until you clear it. Everyone sees it (scores, standings).</p>
+            <div v-for="e in wk.scoreboard" :key="e.id" :class="['game', { fixed: e.overridden }]">
+              <div class="g-who">
+                <b>{{ e.away.abbr }} @ {{ e.home.abbr }}</b>
+                <small>{{ fmt(e.kickoff) }}</small>
+                <span v-if="e.overridden" class="tag fix">fixed</span>
+              </div>
+              <div class="g-edit" v-if="scoreEdit[e.id]">
+                <select v-model="scoreEdit[e.id].state" :aria-label="`${e.away.abbr} at ${e.home.abbr} status`">
+                  <option v-for="[v, label] in STATES" :key="v" :value="v">{{ label }}</option>
+                </select>
+                <template v-if="scoreEdit[e.id].state !== 'pre'">
+                  <label>{{ e.away.abbr }} <input class="score" type="number" min="0" inputmode="numeric" v-model.number="scoreEdit[e.id].away" /></label>
+                  <label>{{ e.home.abbr }} <input class="score" type="number" min="0" inputmode="numeric" v-model.number="scoreEdit[e.id].home" /></label>
+                </template>
+                <button class="btn ghost sm" :disabled="!changed(e)" @click="fixScore(e)">Save</button>
+                <button v-if="e.overridden" class="btn ghost sm" @click="clearScore(e)">Use ESPN</button>
+                <small class="note">{{ notes[`g-${e.id}`] }}</small>
+              </div>
+            </div>
+          </template>
+        </template>
 
         <h4>Pick deadlines</h4>
         <p v-if="!wk.deadlines.length" class="muted">No schedule for this week (ESPN unreachable?).</p>
@@ -388,6 +448,15 @@ tr.inactive, li.inactive { opacity: .55; }
 li.hidden .u-who b { color: var(--muted); }
 .tag { font-size: .65rem; text-transform: uppercase; letter-spacing: .06em; background: var(--ink); color: var(--on-ink); padding: 2px 6px; border-radius: 6px; margin-left: 4px; }
 .tag.off { background: #94a3b8; }
+.tag.fix { background: var(--amber-ink); }
+.linkish { border: 0; background: none; padding: 6px 0; color: var(--blue); font-size: .85rem; cursor: pointer; }
+.game { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 10px; padding: 9px 0; border-top: 1px solid var(--line-soft); }
+.g-who { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
+.g-who small { color: var(--faint); }
+.g-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.g-edit label { display: flex; align-items: center; gap: 4px; font-size: .8rem; color: var(--text-2); }
+.g-edit select { border: 1px solid var(--line-strong); border-radius: 9px; padding: 6px 8px; background: var(--card); color: var(--text); font-size: 1rem; }
+.score { width: 58px; font-size: 1rem; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .note { color: var(--muted); }
 .ok { color: var(--pos); font-size: .85rem; }

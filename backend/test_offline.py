@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -6,7 +7,9 @@ from unittest import mock
 
 import httpx
 
-from backend import db, espn
+from fastapi import HTTPException
+
+from backend import admin, db, espn
 
 TEAM = lambda abbr, record=None: {"abbr": abbr, "location": abbr, "name": abbr, "logo": None, "color": "112233",
                                   "alternateColor": "ffffff", "record": record}
@@ -27,15 +30,21 @@ def espn_event(eid, state):
             "competitions": [{"competitors": [team("home", 38), team("away", 20)]}]}
 
 
+# Monday 10 PM ET of week 12, the late game on: the week isn't closed yet (that's Tuesday noon ET)
+MONDAY_NIGHT = time.mktime(time.strptime("2026-12-01T03:00Z", "%Y-%m-%dT%H:%MZ")) - time.timezone
+WEDNESDAY = MONDAY_NIGHT + 2 * 86400
+
+
 def down(*a, **k):
     raise httpx.ConnectError("no route")
 
 
-def up(events, week=12):
+def up(events, week=12, delay=0):
     calls = []
 
     def get(url, params=None, timeout=None):
         calls.append(params)
+        time.sleep(delay)
         return httpx.Response(200, json={"week": {"number": week}, "events": events}, request=httpx.Request("GET", url))
     return get, calls
 
@@ -47,7 +56,9 @@ class Offline(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [mock.patch.object(db, "DB_PATH", Path(self.tmp.name) / "pool.db"),
                         mock.patch.object(espn.httpx, "get", down),
-                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None)]
+                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None),
+                        mock.patch.object(espn, "_current", None),
+                        mock.patch.object(espn.time, "time", lambda: MONDAY_NIGHT)]
         for p in self.patches:
             p.start()
         db.init()
@@ -106,7 +117,9 @@ class FinishedWeeks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [mock.patch.object(db, "DB_PATH", Path(self.tmp.name) / "pool.db"),
-                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None)]
+                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None),
+                        mock.patch.object(espn, "_current", None),
+                        mock.patch.object(espn.time, "time", lambda: MONDAY_NIGHT)]
         for p in self.patches:
             p.start()
         db.init()
@@ -141,6 +154,137 @@ class FinishedWeeks(unittest.TestCase):
         with mock.patch.object(espn.httpx, "get", get):
             espn.fetch_week(12)
         self.assertEqual(len(calls), 1)
+
+
+
+class Requests(unittest.TestCase):
+    """However many people are on, ESPN sees about one request per week per 30s while games are on, fewer otherwise."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patches = [mock.patch.object(db, "DB_PATH", Path(self.tmp.name) / "pool.db"),
+                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None),
+                        mock.patch.object(espn, "_current", None)]
+        for p in self.patches:
+            p.start()
+        db.init()
+        espn._cache.clear()
+        self.now = time.time()
+        self.clock = mock.patch.object(espn.time, "time", lambda: self.now)
+        self.clock.start()
+
+    def tearDown(self):
+        self.clock.stop()
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def later(self, seconds):
+        self.now += seconds
+
+    def kickoff(self, minutes):
+        return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(self.now + minutes * 60))
+
+    def scoreboard(self, *states_kickoffs):
+        return [{**espn_event(str(i), st), "date": k} for i, (st, k) in enumerate(states_kickoffs)]
+
+    def test_people_loading_at_once_share_one_request(self):
+        self.clock.stop()  # real time: the threads overlap while the first request is out
+        get, calls = up(self.scoreboard(("in", "2026-12-06T18:00Z")), delay=.2)
+        with mock.patch.object(espn.httpx, "get", get):
+            threads = [threading.Thread(target=espn.fetch_week, args=(12,)) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.clock.start()
+        self.assertEqual(len(calls), 1)
+
+    def test_current_week_and_its_number_share_a_copy(self):
+        get, calls = up(self.scoreboard(("pre", self.kickoff(600))), week=13)
+        with mock.patch.object(espn.httpx, "get", get):
+            self.assertEqual(espn.fetch_week()["week"], 13)
+            espn.fetch_week(13)
+            espn.fetch_week()
+        self.assertEqual(len(calls), 1)
+
+    def test_nothing_on_refreshes_every_five_minutes(self):
+        get, calls = up(self.scoreboard(("pre", self.kickoff(600))))
+        with mock.patch.object(espn.httpx, "get", get):
+            espn.fetch_week(12)
+            self.later(60)
+            espn.fetch_week(12)
+            self.assertEqual(len(calls), 1)
+            self.later(5 * 60)
+            espn.fetch_week(12)
+        self.assertEqual(len(calls), 2)
+
+    def test_game_on_or_due_refreshes_every_30_seconds(self):
+        get, calls = up(self.scoreboard(("pre", self.kickoff(-1)), ("pre", self.kickoff(600))))  # first one due now
+        with mock.patch.object(espn.httpx, "get", get):
+            espn.fetch_week(12)
+            self.later(31)
+            espn.fetch_week(12)
+        self.assertEqual(len(calls), 2)
+
+
+class ScoreFixes(unittest.TestCase):
+    """An admin's fix wins over ESPN's state and score until it's cleared."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patches = [mock.patch.object(db, "DB_PATH", Path(self.tmp.name) / "pool.db"),
+                        mock.patch.object(espn.httpx, "get", down),
+                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None),
+                        mock.patch.object(espn, "_current", None),
+                        mock.patch.object(espn.time, "time", lambda: MONDAY_NIGHT)]
+        for p in self.patches:
+            p.start()
+        db.init()
+        espn._cache.clear()
+        db.save_results(12, [event("1", "2026-11-29T18:00Z", "post", "Final"), event("2", "2026-12-01T01:15Z", "in")])
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_fix_a_game_stuck_live(self):
+        admin.fix_score("2", admin.ScoreFix(state="post", homeScore=20, awayScore=38))
+        e = espn.fetch_week(12)["events"][1]
+        self.assertEqual((e["state"], e["scores"], e["detail"], e["overridden"]), ("post", {"home": 20, "away": 38}, "Final", True))
+        r = db.get_results()["2"]
+        self.assertEqual((r["state"], r["home_score"], r["away_score"]), ("post", 20, 38))
+
+    def test_fixed_week_counts_as_finished(self):
+        admin.fix_score("2", admin.ScoreFix(state="post", homeScore=20, awayScore=38))
+        get, calls = up([])
+        with mock.patch.object(espn.httpx, "get", get):
+            self.assertNotIn("offline", espn.fetch_week(12))
+        self.assertEqual(calls, [])
+
+    def test_espn_refresh_keeps_the_fix_until_cleared(self):
+        admin.fix_score("2", admin.ScoreFix(state="post", homeScore=20, awayScore=38))
+        get, _ = up([espn_event("1", "post"), {**espn_event("2", "in")}])  # ESPN still says live, 38-20 the other way
+        with mock.patch.object(espn.httpx, "get", get):
+            espn.download(12)
+        self.assertEqual(db.get_results()["2"]["state"], "post")
+        admin.clear_score("2")
+        self.assertEqual(db.get_results()["2"]["state"], "in")
+
+    def test_closed_week_skips_espn_and_keeps_the_stuck_game_for_a_fix(self):
+        get, calls = up([])
+        with mock.patch.object(espn.httpx, "get", get), mock.patch.object(espn.time, "time", lambda: WEDNESDAY):
+            data = espn.fetch_week(12)
+        self.assertEqual(calls, [])
+        self.assertNotIn("offline", data)
+        self.assertEqual(data["events"][1]["state"], "in")  # left as saved: an admin fixes it by hand
+
+    def test_live_or_final_needs_both_scores(self):
+        with self.assertRaises(HTTPException):
+            admin.fix_score("2", admin.ScoreFix(state="post", homeScore=20))
+        with self.assertRaises(HTTPException):
+            admin.fix_score("nope", admin.ScoreFix(state="post", homeScore=1, awayScore=2))
 
 
 if __name__ == "__main__":

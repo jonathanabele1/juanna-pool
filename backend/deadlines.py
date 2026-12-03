@@ -68,5 +68,19 @@ def reveal_at(kickoffs) -> datetime | None:
     return datetime.combine(min(sundays), REVEAL, ET).astimezone(timezone.utc) if sundays else None
 
 
+# Tuesday noon ET after a week's last game: the week is over, Monday night included. Its scores come from the database
+# from then on, never ESPN; a game ESPN never finished stays as last saved for an admin to fix by hand.
+DONE = time(12)
+
+
+def done_at(kickoffs) -> datetime | None:
+    """Noon ET on the first Tuesday after the week's last kickoff (None when no kickoff is known)."""
+    days = [_parse(k).astimezone(ET).date() for k in kickoffs if k]
+    if not days:
+        return None
+    last = max(days)
+    return datetime.combine(last + timedelta(days=(1 - last.weekday()) % 7 or 7), DONE, ET).astimezone(timezone.utc)
+
+
 def is_past(deadline: str | None, now: datetime | None = None) -> bool:
     return bool(deadline) and _parse(deadline) <= (now or datetime.now(timezone.utc))

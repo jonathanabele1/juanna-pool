@@ -3,21 +3,28 @@
 DraftKings' own site blocks automated requests, so we don't hit it directly.
 """
 import logging
+import threading
 import time
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import HTTPException
 
 from . import db, demo
+from .deadlines import done_at
 
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
 SEASON = 2026
-LIVE_TTL = 30  # seconds; games in progress refresh this often
-FINAL_TTL = 3600
+LIVE_TTL = 30  # seconds; a week with a game on (or past its kickoff) refreshes this often, however many people are on
+IDLE_TTL = 5 * 60  # nothing on: lines barely move (matches the picks page's idle refresh)
+CURRENT_TTL = 10 * 60  # how long the current week number is trusted before asking ESPN again
 RETRY_AFTER = 60  # seconds; after a failed fetch, serve the saved copy this long before trying ESPN again
 SINCE = f"{SEASON}-09-01"  # saved games before this are last season's (week numbers repeat)
 
-_cache: dict = {}  # key (week|None) -> (fetched_at, data)
+_cache: dict = {}  # week -> (fetched_at, data)
+_current: tuple[float, int] | None = None  # (when, ESPN's current week): "the current week" shares that week's cache
+_locks: dict[int | None, threading.Lock] = {}  # one ESPN request per week at a time; the rest wait for its answer
+_locks_guard = threading.Lock()
 log = logging.getLogger("uvicorn.error")  # shows up in the Railway logs
 _retry_at = 0.0
 last_error: dict | None = None  # {at (ms), week, error} from the last failed fetch, until one succeeds
@@ -122,9 +129,10 @@ def _event(e: dict) -> dict:
 
 
 def fetch_week(week: int | None = None) -> dict:
-    """Events for a week (None = ESPN's current week). Final results are persisted.
+    """Events for a week (None = ESPN's current week), with an admin's score fixes on top. Final results are persisted.
     In an admin's test live mode the current week (or a later one) comes back with fake scores (see demo.py)."""
     data = _fetch_week(week)
+    data = {**data, "events": db.apply_overrides(data["events"])}
     if demo.active() and data["week"] and data["week"] >= _current_week():
         return demo.scoreboard(data)  # finished weeks stay real
     return data
@@ -137,21 +145,50 @@ def _current_week() -> int:
         return 1
 
 
+def week_done(events: list[dict], now: float | None = None) -> bool:
+    """Past Tuesday noon ET after the week's last game (see deadlines.done_at)."""
+    at = done_at(e.get("kickoff") for e in events)
+    return bool(at) and datetime.fromtimestamp(time.time() if now is None else now, timezone.utc) >= at
+
+
+def _ttl(events: list[dict], now: float) -> int:
+    """LIVE_TTL while a game is on or due to start (ESPN may not have flipped it to live yet), else IDLE_TTL."""
+    t = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now))
+    on = any(e["state"] == "in" or (e["state"] == "pre" and (e.get("kickoff") or "~") <= t) for e in events)
+    return LIVE_TTL if on else IDLE_TTL
+
+
+def _fresh(week: int | None, now: float) -> dict | None:
+    if week is None:
+        if _current and now - _current[0] < CURRENT_TTL:
+            return _fresh(_current[1], now)
+        return None
+    hit = _cache.get(week)
+    return hit[1] if hit and now - hit[0] < _ttl(hit[1]["events"], now) else None
+
+
+def _lock(week: int | None) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(week, threading.Lock())
+
+
 def _fetch_week(week: int | None = None) -> dict:
     now = time.time()
-    hit = _cache.get(week)
-    if hit:
-        ttl = FINAL_TTL if all(e["state"] == "post" for e in hit[1]["events"]) else LIVE_TTL
-        if now - hit[0] < ttl:
-            return hit[1]
+    if hit := _fresh(week, now):
+        return hit
+    if week is None and _current and now - _current[0] < CURRENT_TTL:
+        week = _current[1]  # known current week, its copy expired: fetch it by number
     stored = db.stored_events(week, SINCE) if week else []
-    if stored and all(e["state"] == "post" and e["detail"] for e in stored):
+    if stored and (all(e["state"] == "post" and e["detail"] for e in stored) or week_done(stored, now)):
         return {"week": week, "fetchedAt": int(now * 1000), "events": stored}  # finished: nothing left to change
-    if now >= _retry_at:
-        try:
-            return download(week)
-        except httpx.HTTPError:
-            pass
+    with _lock(week):
+        if hit := _fresh(week, time.time()):  # someone else fetched it while we waited
+            return hit
+        if time.time() >= _retry_at:
+            try:
+                return download(week)
+            except httpx.HTTPError:
+                pass
     # offline: the schedule and scores we saved last time
     if not week:  # the current week: guess it from the saved schedule
         week = db.stored_current_week(time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now - 12 * 3600)), SINCE)
@@ -164,7 +201,7 @@ def _fetch_week(week: int | None = None) -> dict:
 def download(week: int | None = None) -> dict:
     """A week straight from ESPN (None = the current week), saved and cached. Raises httpx.HTTPError when ESPN can't be
     reached; until RETRY_AFTER passes, other requests then use the saved copy instead of trying again."""
-    global _retry_at, last_error
+    global _retry_at, last_error, _current
     now = time.time()
     # with no week, ask for the current scoreboard: dates=SEASON alone returns ~100 games across the calendar year
     params = {"dates": SEASON, "seasontype": 2, "week": week} if week else {}
@@ -184,7 +221,9 @@ def download(week: int | None = None) -> dict:
         "fetchedAt": int(now * 1000),
         "events": [_event(e) for e in j.get("events", [])],
     }
-    _cache[week] = (now, data)
     if number:
+        _cache[number] = (now, data)
+        if week is None:
+            _current = (now, number)
         db.save_results(number, data["events"])
     return data

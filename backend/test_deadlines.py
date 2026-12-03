@@ -1,6 +1,6 @@
 import unittest
 
-from backend.deadlines import compute, reveal_at
+from backend.deadlines import compute, done_at, reveal_at
 
 # week 5, 2026: Thursday night, a London game Sunday morning, Sunday afternoon, Monday night
 KICKOFFS = {
@@ -44,6 +44,20 @@ class Reveal(unittest.TestCase):
 
     def test_no_sunday_game_known(self):
         self.assertIsNone(reveal_at([KICKOFFS["thu"], None]))
+
+
+class WeekDone(unittest.TestCase):
+    def test_tuesday_noon_after_monday_night(self):
+        self.assertEqual(done_at(KICKOFFS.values()).isoformat(), "2026-10-13T16:00:00+00:00")  # Tue noon EDT
+
+    def test_week_ending_sunday_still_waits_for_tuesday(self):
+        self.assertEqual(done_at([KICKOFFS["sun"]]).isoformat(), "2026-10-13T16:00:00+00:00")
+
+    def test_a_tuesday_game_moves_it_a_week(self):
+        self.assertEqual(done_at(["2026-12-02T01:00Z"]).isoformat(), "2026-12-08T17:00:00+00:00")  # Tue 8 PM EST game
+
+    def test_no_kickoffs(self):
+        self.assertIsNone(done_at([]))
 
 
 if __name__ == "__main__":
