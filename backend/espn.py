@@ -3,6 +3,7 @@
 DraftKings' own site blocks automated requests, so we don't hit it directly.
 """
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -14,6 +15,19 @@ from . import db, demo
 from .deadlines import done_at
 
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
+# The same scoreboard from other ESPN hosts, tried in turn when one refuses us (cdn wraps it in content.sbData).
+# ESPN_RELAY (optional) is a relay on other IPs that forwards to ESPN (see docs/deploy.md); tried first when set.
+SOURCES = [u for u in [os.environ.get("ESPN_RELAY"), ESPN,
+                       "https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard",
+                       "https://cdn.espn.com/core/nfl/scoreboard"] if u]
+# ESPN's edge turns away requests that don't look like a browser (httpx's default User-Agent), more so from cloud IPs
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.espn.com/",
+}
 SEASON = 2026
 LIVE_TTL = 30  # seconds; a week with a game on (or past its kickoff) refreshes this often, however many people are on
 IDLE_TTL = 5 * 60  # nothing on: lines barely move (matches the picks page's idle refresh)
@@ -27,6 +41,7 @@ _locks: dict[int | None, threading.Lock] = {}  # one ESPN request per week at a 
 _locks_guard = threading.Lock()
 log = logging.getLogger("uvicorn.error")  # shows up in the Railway logs
 _retry_at = 0.0
+_source = 0  # index into SOURCES of the last one that answered: start there next time
 last_error: dict | None = None  # {at (ms), week, error} from the last failed fetch, until one succeeds
 
 
@@ -198,23 +213,44 @@ def _fetch_week(week: int | None = None) -> dict:
     raise HTTPException(503, f"Could not reach ESPN: {last_error['error'] if last_error else 'unknown error'}")
 
 
+def _get(params: dict) -> dict:
+    """The scoreboard JSON from the first source that answers, starting with the last one that did. Raises
+    httpx.HTTPError naming every source's failure when none do."""
+    global _source
+    errors = []
+    for i in [*range(_source, len(SOURCES)), *range(_source)]:
+        url = SOURCES[i]
+        cdn = "cdn.espn.com" in url
+        try:
+            r = httpx.get(url, params={**params, "xhr": 1} if cdn else params, headers=HEADERS, timeout=15)
+            r.raise_for_status()
+            j = r.json()
+            j = j["content"]["sbData"] if cdn else j
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            errors.append(f"{httpx.URL(url).host}: {type(exc).__name__}: {exc}")
+            continue
+        if i != _source:
+            log.warning("ESPN: now using %s", httpx.URL(url).host)
+        _source = i
+        return j
+    raise httpx.HTTPError(" | ".join(errors))
+
+
 def download(week: int | None = None) -> dict:
     """A week straight from ESPN (None = the current week), saved and cached. Raises httpx.HTTPError when ESPN can't be
-    reached; until RETRY_AFTER passes, other requests then use the saved copy instead of trying again."""
+    reached on any source; until RETRY_AFTER passes, other requests then use the saved copy instead of trying again."""
     global _retry_at, last_error, _current
     now = time.time()
     # with no week, ask for the current scoreboard: dates=SEASON alone returns ~100 games across the calendar year
     params = {"dates": SEASON, "seasontype": 2, "week": week} if week else {}
     try:
-        r = httpx.get(ESPN, params=params, timeout=15)
-        r.raise_for_status()
+        j = _get(params)
     except httpx.HTTPError as exc:
         _retry_at = now + RETRY_AFTER
-        last_error = {"at": int(now * 1000), "week": week, "error": f"{type(exc).__name__}: {exc}"}
+        last_error = {"at": int(now * 1000), "week": week, "error": str(exc)}
         log.warning("ESPN fetch failed (week %s): %s", week, last_error["error"])
         raise
     _retry_at, last_error = 0, None
-    j = r.json()
     number = (j.get("week") or {}).get("number") or week
     data = {
         "week": number,

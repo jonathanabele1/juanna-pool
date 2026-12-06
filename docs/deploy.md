@@ -51,3 +51,23 @@ the original is kept as `backend/data/pool.pre-accounts.db`).
 ## Backups
 Admin → Backup → **Download backup** saves everything (accounts, lines, picks, images) as one `.db` file. Do it
 every week or so. Railway volumes also have snapshot backups in the volume settings.
+
+## When ESPN blocks the server
+Scores and lines come from ESPN's public scoreboard. ESPN's edge sometimes refuses requests from cloud IPs like
+Railway's (Admin → Week shows the error, e.g. `403 Forbidden`). The app already sends browser-like headers and falls
+back across three ESPN hosts (`site.api`, `site.web.api`, `cdn.espn.com`), and the site keeps serving saved scores
+meanwhile. If all three are refused, put a relay on Cloudflare's IPs in front of ESPN (free tier is plenty):
+1. Cloudflare dashboard → **Workers & Pages → Create → Worker**, paste this, **Deploy**:
+   ```js
+   export default {
+     async fetch(req) {
+       const url = new URL(req.url);
+       url.protocol = "https:";
+       url.hostname = "site.api.espn.com";
+       url.pathname = "/apis/site/v2/sports/football/nfl/scoreboard";
+       return fetch(url, { headers: { "User-Agent": req.headers.get("User-Agent") || "Mozilla/5.0" } });
+     },
+   };
+   ```
+2. Railway → service → **Variables**: `ESPN_RELAY` = the worker's URL (e.g. `https://espn-relay.<you>.workers.dev`).
+   It's tried before the ESPN hosts. **Admin → Week → Re-pull scores** confirms it works.

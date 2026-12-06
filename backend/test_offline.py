@@ -42,7 +42,7 @@ def down(*a, **k):
 def up(events, week=12, delay=0):
     calls = []
 
-    def get(url, params=None, timeout=None):
+    def get(url, params=None, **k):
         calls.append(params)
         time.sleep(delay)
         return httpx.Response(200, json={"week": {"number": week}, "events": events}, request=httpx.Request("GET", url))
@@ -81,7 +81,7 @@ class Offline(unittest.TestCase):
             data = espn.fetch_week()
         self.assertEqual((data["week"], data["offline"]), (13, True))
         self.assertEqual([e["id"] for e in data["events"]], ["3", "4"])
-        self.assertEqual(data["error"]["error"], "ConnectError: no route")
+        self.assertIn("site.api.espn.com: ConnectError: no route", data["error"]["error"])
 
     def test_monday_night_stays_its_week(self):
         with self.at("2026-12-01T03:00Z"):  # Monday 10 PM ET, the late game still on
@@ -95,6 +95,20 @@ class Offline(unittest.TestCase):
         e = espn.fetch_week(12)["events"][0]
         self.assertEqual((e["detail"], e["home"]["record"], e["away"]["record"]), ("Final", "5-6", "4-7"))
         self.assertEqual(e["home"]["alternateColor"], "ffffff")
+
+    def test_falls_back_to_another_espn_host(self):
+        ok, _ = up([espn_event("1", "post"), espn_event("2", "post")])
+        hosts = []
+
+        def get(url, params=None, **k):
+            hosts.append(httpx.URL(url).host)
+            if "site.api" in url:
+                return httpx.Response(403, request=httpx.Request("GET", url))
+            return ok(url, params)
+        with mock.patch.object(espn.httpx, "get", get), mock.patch.object(espn, "_source", 0):
+            self.assertEqual(len(espn.download(12)["events"]), 2)
+            espn.download(12)
+        self.assertEqual(hosts, ["site.api.espn.com", "site.web.api.espn.com", "site.web.api.espn.com"])
 
     def test_waits_before_trying_espn_again(self):
         get, calls = up([])
