@@ -33,14 +33,18 @@ LIVE_TTL = 30  # seconds; a week with a game on (or past its kickoff) refreshes 
 IDLE_TTL = 5 * 60  # nothing on: lines barely move (matches the picks page's idle refresh)
 CURRENT_TTL = 10 * 60  # how long the current week number is trusted before asking ESPN again
 RETRY_AFTER = 60  # seconds; after a failed fetch, serve the saved copy this long before trying ESPN again
+MAX_RETRY_AFTER = 5 * 60  # that wait doubles with each failure in a row, up to this, so a blocked server doesn't keep knocking
+DUE_FOR = 3 * 3600  # a game still "pre" this long after kickoff (postponed, delayed) stops counting as on
+TIMEOUT = httpx.Timeout(10, connect=5)  # per source: a hung ESPN host gives way to the next one quickly
 SINCE = f"{SEASON}-09-01"  # saved games before this are last season's (week numbers repeat)
 
 _cache: dict = {}  # week -> (fetched_at, data)
 _current: tuple[float, int] | None = None  # (when, ESPN's current week): "the current week" shares that week's cache
-_locks: dict[int | None, threading.Lock] = {}  # one ESPN request per week at a time; the rest wait for its answer
+_locks: dict[int | None, threading.Lock] = {}  # one ESPN request per week at a time; the rest use the last copy
 _locks_guard = threading.Lock()
 log = logging.getLogger("uvicorn.error")  # shows up in the Railway logs
 _retry_at = 0.0
+_failures = 0  # failed fetches in a row (for the backoff)
 _source = 0  # index into SOURCES of the last one that answered: start there next time
 last_error: dict | None = None  # {at (ms), week, error} from the last failed fetch, until one succeeds
 
@@ -168,8 +172,8 @@ def week_done(events: list[dict], now: float | None = None) -> bool:
 
 def _ttl(events: list[dict], now: float) -> int:
     """LIVE_TTL while a game is on or due to start (ESPN may not have flipped it to live yet), else IDLE_TTL."""
-    t = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now))
-    on = any(e["state"] == "in" or (e["state"] == "pre" and (e.get("kickoff") or "~") <= t) for e in events)
+    t, late = (time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(x)) for x in (now, now - DUE_FOR))
+    on = any(e["state"] == "in" or (e["state"] == "pre" and late < (e.get("kickoff") or "~") <= t) for e in events)
     return LIVE_TTL if on else IDLE_TTL
 
 
@@ -196,7 +200,12 @@ def _fetch_week(week: int | None = None) -> dict:
     stored = db.stored_events(week, SINCE) if week else []
     if stored and (all(e["state"] == "post" and e["detail"] for e in stored) or week_done(stored, now)):
         return {"week": week, "fetchedAt": int(now * 1000), "events": stored}  # finished: nothing left to change
-    with _lock(week):
+    lock = _lock(week)
+    if not lock.acquire(blocking=False):  # someone is already asking ESPN: use the copy we have rather than queue
+        if last := _cache.get(week or (_current and _current[1])):
+            return last[1]
+        lock.acquire()
+    try:
         if hit := _fresh(week, time.time()):  # someone else fetched it while we waited
             return hit
         if time.time() >= _retry_at:
@@ -204,6 +213,8 @@ def _fetch_week(week: int | None = None) -> dict:
                 return download(week)
             except httpx.HTTPError:
                 pass
+    finally:
+        lock.release()
     # offline: the schedule and scores we saved last time
     if not week:  # the current week: guess it from the saved schedule
         week = db.stored_current_week(time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now - 12 * 3600)), SINCE)
@@ -222,7 +233,7 @@ def _get(params: dict) -> dict:
         url = SOURCES[i]
         cdn = "cdn.espn.com" in url
         try:
-            r = httpx.get(url, params={**params, "xhr": 1} if cdn else params, headers=HEADERS, timeout=15)
+            r = httpx.get(url, params={**params, "xhr": 1} if cdn else params, headers=HEADERS, timeout=TIMEOUT)
             r.raise_for_status()
             j = r.json()
             j = j["content"]["sbData"] if cdn else j
@@ -238,19 +249,20 @@ def _get(params: dict) -> dict:
 
 def download(week: int | None = None) -> dict:
     """A week straight from ESPN (None = the current week), saved and cached. Raises httpx.HTTPError when ESPN can't be
-    reached on any source; until RETRY_AFTER passes, other requests then use the saved copy instead of trying again."""
-    global _retry_at, last_error, _current
+    reached on any source; until the backoff passes, other requests then use the saved copy instead of trying again."""
+    global _retry_at, _failures, last_error, _current
     now = time.time()
     # with no week, ask for the current scoreboard: dates=SEASON alone returns ~100 games across the calendar year
     params = {"dates": SEASON, "seasontype": 2, "week": week} if week else {}
     try:
         j = _get(params)
     except httpx.HTTPError as exc:
-        _retry_at = now + RETRY_AFTER
+        _failures += 1
+        _retry_at = now + min(RETRY_AFTER * 2 ** (_failures - 1), MAX_RETRY_AFTER)
         last_error = {"at": int(now * 1000), "week": week, "error": str(exc)}
         log.warning("ESPN fetch failed (week %s): %s", week, last_error["error"])
         raise
-    _retry_at, last_error = 0, None
+    _retry_at, _failures, last_error = 0, 0, None
     number = (j.get("week") or {}).get("number") or week
     data = {
         "week": number,

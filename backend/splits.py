@@ -5,6 +5,7 @@ they kick off, so each game's last-seen split is saved and keeps showing afterwa
 """
 import html
 import re
+import threading
 import time
 
 import httpx
@@ -17,6 +18,7 @@ TTL = 10 * 60
 MAX_PAGES = 4
 
 _cache: dict = {"at": 0.0, "games": []}
+_lock = threading.Lock()  # one trip to DraftKings at a time; anyone else uses the last copy meanwhile
 
 
 def _text(s: str) -> str:
@@ -56,9 +58,16 @@ def parse(page: str) -> list[dict]:
 
 def fetch() -> list[dict]:
     """Every upcoming NFL game on DK's splits page (cached; [] if DraftKings can't be reached)."""
-    now = time.time()
-    if now - _cache["at"] < TTL:
+    if time.time() - _cache["at"] < TTL or not _lock.acquire(blocking=False):
         return _cache["games"]
+    try:
+        return _download()
+    finally:
+        _lock.release()
+
+
+def _download() -> list[dict]:
+    now = time.time()
     games, seen = [], set()
     try:
         for page in range(1, MAX_PAGES + 1):

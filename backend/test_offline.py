@@ -56,7 +56,7 @@ class Offline(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [mock.patch.object(db, "DB_PATH", Path(self.tmp.name) / "pool.db"),
                         mock.patch.object(espn.httpx, "get", down),
-                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None),
+                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "_failures", 0), mock.patch.object(espn, "last_error", None),
                         mock.patch.object(espn, "_current", None),
                         mock.patch.object(espn.time, "time", lambda: MONDAY_NIGHT)]
         for p in self.patches:
@@ -117,6 +117,18 @@ class Offline(unittest.TestCase):
             self.assertTrue(espn.fetch_week(12)["offline"])  # within a minute: saved copy, no request
             self.assertEqual(calls, [])
 
+    def test_backs_off_longer_while_espn_keeps_failing(self):
+        get, calls = up([])
+        with mock.patch.object(espn.time, "time", lambda: MONDAY_NIGHT):
+            espn.fetch_week(12)                  # 1st failure: wait 1 minute
+        for wait, failures in ((61, 2), (121, 3), (241, 4), (301, 5), (301, 6)):  # 2, 4, then capped at 5 minutes
+            with mock.patch.object(espn.time, "time", lambda: espn._retry_at - 1):
+                espn.fetch_week(12)              # not yet: no request
+            with mock.patch.object(espn.time, "time", lambda: espn._retry_at):
+                before = espn._retry_at
+                espn.fetch_week(12)
+            self.assertEqual((espn._failures, round(espn._retry_at - before)), (failures, min(2 ** (failures - 1) * 60, 300)))
+
     def test_repull_fixes_a_game_stuck_live(self):
         get, _ = up([espn_event("1", "post"), espn_event("2", "post")])
         with mock.patch.object(espn.httpx, "get", get):
@@ -131,7 +143,7 @@ class FinishedWeeks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [mock.patch.object(db, "DB_PATH", Path(self.tmp.name) / "pool.db"),
-                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None),
+                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "_failures", 0), mock.patch.object(espn, "last_error", None),
                         mock.patch.object(espn, "_current", None),
                         mock.patch.object(espn.time, "time", lambda: MONDAY_NIGHT)]
         for p in self.patches:
@@ -177,7 +189,7 @@ class Requests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [mock.patch.object(db, "DB_PATH", Path(self.tmp.name) / "pool.db"),
-                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None),
+                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "_failures", 0), mock.patch.object(espn, "last_error", None),
                         mock.patch.object(espn, "_current", None)]
         for p in self.patches:
             p.start()
@@ -233,6 +245,38 @@ class Requests(unittest.TestCase):
             espn.fetch_week(12)
         self.assertEqual(len(calls), 2)
 
+    def test_live_sunday_with_many_people_on(self):
+        """30 people polling every 30s for 10 minutes while a game is on: one ESPN request per 30s, not one each."""
+        get, calls = up(self.scoreboard(("in", self.kickoff(-60))))
+        with mock.patch.object(espn.httpx, "get", get):
+            for tick in range(20 * 30):          # 30 people, each on their own 30s cycle, a second apart
+                self.later(1)
+                espn.fetch_week(12)
+        self.assertEqual(len(calls), 20)
+
+    def test_people_use_the_last_copy_while_espn_is_asked(self):
+        self.clock.stop()
+        espn._cache[12] = (time.time() - 600, {"week": 12, "fetchedAt": 1, "events": self.scoreboard()})  # expired
+        get, calls = up(self.scoreboard(("in", "2026-12-06T18:00Z")), delay=.3)
+        with mock.patch.object(espn.httpx, "get", get):
+            first = threading.Thread(target=espn.fetch_week, args=(12,))
+            first.start()
+            time.sleep(.05)
+            started = time.time()
+            self.assertEqual(espn.fetch_week(12)["fetchedAt"], 1)  # the old copy, straight away
+            self.assertLess(time.time() - started, .1)
+            first.join()
+        self.clock.start()
+        self.assertEqual(len(calls), 1)
+
+    def test_postponed_game_stops_the_30_second_refresh(self):
+        get, calls = up(self.scoreboard(("post", self.kickoff(-300)), ("pre", self.kickoff(-4 * 60))))  # 4h late
+        with mock.patch.object(espn.httpx, "get", get):
+            espn.fetch_week(12)
+            self.later(31)
+            espn.fetch_week(12)
+        self.assertEqual(len(calls), 1)
+
     def test_game_on_or_due_refreshes_every_30_seconds(self):
         get, calls = up(self.scoreboard(("pre", self.kickoff(-1)), ("pre", self.kickoff(600))))  # first one due now
         with mock.patch.object(espn.httpx, "get", get):
@@ -249,7 +293,7 @@ class ScoreFixes(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [mock.patch.object(db, "DB_PATH", Path(self.tmp.name) / "pool.db"),
                         mock.patch.object(espn.httpx, "get", down),
-                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "last_error", None),
+                        mock.patch.object(espn, "_retry_at", 0.0), mock.patch.object(espn, "_failures", 0), mock.patch.object(espn, "last_error", None),
                         mock.patch.object(espn, "_current", None),
                         mock.patch.object(espn.time, "time", lambda: MONDAY_NIGHT)]
         for p in self.patches:
